@@ -4,11 +4,12 @@ import io.mockk.clearAllMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -412,5 +413,88 @@ class SingleFlightUnitCommandTest {
         // Then
         kotlin.test.assertFalse(executorCompleted)
         kotlin.test.assertTrue(job.await().isFailure)
+    }
+
+    // -------------------------------------------------------------------------
+    // Robustness
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `when app scope is already cancelled then the first and the next call end with cancellation`() = runTest {
+        // Given
+        var executorCallCount = 0
+        val appScope = TestScope(testDispatcher).apply { cancel() }
+        val command = SingleFlightUnitCommand(appScope, executor = { executorCallCount++; successValue })
+
+        // When
+        val first = runCatching { command.execute() }
+        val second = runCatching { command.execute() }
+
+        // Then
+        kotlin.test.assertIs<CancellationException>(first.exceptionOrNull())
+        kotlin.test.assertIs<CancellationException>(second.exceptionOrNull())
+        kotlin.test.assertEquals(0, executorCallCount)
+    }
+
+    @Test
+    fun `when app scope is cancelled during a call then onError is not invoked and the caller gets the cancellation`() = runTest {
+        // Given
+        var onErrorException: Exception? = null
+        val appScope = TestScope(testDispatcher)
+        val command = SingleFlightUnitCommand(
+            scope = appScope,
+            executor = { delay(1000); successValue },
+            onError = { onErrorException = it }
+        )
+
+        // When
+        val job = async { runCatching { command.execute() } }
+        testScheduler.advanceTimeBy(500)
+        appScope.cancel()
+        testScheduler.advanceTimeBy(500)
+        testScheduler.runCurrent()
+
+        // Then
+        kotlin.test.assertIs<CancellationException>(job.await().exceptionOrNull())
+        kotlin.test.assertNull(onErrorException)
+    }
+
+    @Test
+    fun `when executor throws an error then the caller gets it and the next call triggers fresh executor invocation`() = runTest {
+        // Given
+        var executorCallCount = 0
+        val command = SingleFlightUnitCommand(
+            scope = testScope,
+            executor = {
+                executorCallCount++
+                if (executorCallCount == 1) throw StackOverflowError("boom") else successValue
+            }
+        )
+
+        // When
+        val error = kotlin.test.assertFailsWith<StackOverflowError> { command.execute() }
+        val result = command.execute()
+
+        // Then
+        kotlin.test.assertEquals("boom", error.message)
+        kotlin.test.assertEquals(successValue, result)
+        kotlin.test.assertEquals(2, executorCallCount)
+    }
+
+    @Test
+    fun `when onError throws then the caller gets the executor exception with onError suppressed`() = runTest {
+        // Given
+        val command = SingleFlightUnitCommand<String>(
+            scope = testScope,
+            executor = { throw testException },
+            onError = { throw IllegalStateException("onError failed") }
+        )
+
+        // When
+        val error = kotlin.test.assertFailsWith<RuntimeException> { command.execute() }
+
+        // Then
+        kotlin.test.assertEquals(testException, error)
+        kotlin.test.assertIs<IllegalStateException>(error.suppressedExceptions.single())
     }
 }

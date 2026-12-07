@@ -1,23 +1,30 @@
 package com.yakivmospan.templates.core.data.singleflight
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SingleFlightCommandTest {
@@ -522,5 +529,119 @@ class SingleFlightCommandTest {
 
         assertEquals(2, onExecuteCallCounts)
         assertEquals(2, onErrorCallCount)
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Robustness
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `given app scope already cancelled, when called twice, then both calls end with cancellation`() = testScope.runTest {
+        // Given
+        var executorCallCount = 0
+        val appScope = TestScope(testDispatcher).apply { cancel() }
+        val command = SingleFlightCommand<String, Int>(appScope, executor = { executorCallCount++; 42 })
+
+        // When
+        val first = runCatching { command.execute("key 1") }
+        val second = runCatching { command.execute("key 1") }
+
+        // Then
+        assertIs<CancellationException>(first.exceptionOrNull())
+        assertIs<CancellationException>(second.exceptionOrNull())
+        assertEquals(0, executorCallCount)
+    }
+
+    @Test
+    fun `given active call, when app scope is cancelled, then on error is not invoked and the caller gets the cancellation`() = testScope.runTest {
+        // Given
+        var onErrorException: Exception? = null
+        val appScope = TestScope(testDispatcher)
+        val command = SingleFlightCommand<String, Int>(
+            scope = appScope,
+            executor = { delay(1000); 42 },
+            onError = { onErrorException = it }
+        )
+
+        // When
+        val job = async { runCatching { command.execute("key 1") } }
+        testScheduler.advanceTimeBy(500)
+        appScope.cancel()
+        testScheduler.advanceTimeBy(500)
+        testScheduler.runCurrent()
+
+        // Then
+        assertIs<CancellationException>(job.await().exceptionOrNull())
+        assertNull(onErrorException)
+    }
+
+    @Test
+    fun `given single call, when executor throws an error, then the caller gets it and the next call launches new executor`() = testScope.runTest {
+        // Given
+        var executorCallCount = 0
+        val command = SingleFlightCommand<String, Int>(
+            scope = testScope,
+            executor = {
+                executorCallCount++
+                if (executorCallCount == 1) throw StackOverflowError("boom") else 42
+            }
+        )
+
+        // When
+        val error = assertFailsWith<StackOverflowError> { command.execute("key 1") }
+        val result = command.execute("key 1")
+
+        // Then
+        assertEquals("boom", error.message)
+        assertEquals(42, result)
+        assertEquals(2, executorCallCount)
+    }
+
+    @Test
+    fun `given single call, when on error throws, then the caller gets the executor exception with on error suppressed`() = testScope.runTest {
+        // Given
+        val command = SingleFlightCommand<String, Int>(
+            scope = testScope,
+            executor = { throw RuntimeException("Error message") },
+            onError = { throw IllegalStateException("onError failed") }
+        )
+
+        // When
+        val error = assertFailsWith<RuntimeException> { command.execute("key 1") }
+
+        // Then
+        assertEquals("Error message", error.message)
+        assertIs<IllegalStateException>(error.suppressedExceptions.single())
+    }
+
+    @Test
+    fun `given app scope without supervisor job, when executor throws, then the app scope stays active`() = testScope.runTest {
+        // Given
+        val appScope = TestScope(testDispatcher)
+        val command = SingleFlightCommand<String, Int>(appScope, executor = { throw RuntimeException("Error message") })
+
+        // When
+        assertFailsWith<RuntimeException> { command.execute("key 1") }
+
+        // Then
+        assertTrue(appScope.isActive)
+    }
+
+    @Test
+    fun `given executor times out on its own, when called, then on error is invoked and the caller gets the timeout`() = testScope.runTest {
+        // Given
+        var onErrorException: Exception? = null
+        val command = SingleFlightCommand<String, Int>(
+            scope = testScope,
+            executor = { withTimeout(100) { delay(1000); 42 } },
+            onError = { onErrorException = it }
+        )
+
+        // When
+        val outcome = runCatching { command.execute("key 1") }
+
+        // Then
+        assertIs<TimeoutCancellationException>(outcome.exceptionOrNull())
+        assertIs<TimeoutCancellationException>(onErrorException)
     }
 }
